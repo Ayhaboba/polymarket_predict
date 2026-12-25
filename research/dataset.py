@@ -48,14 +48,24 @@ def download(job):
             sleep(2 ** attempt)
 
 
+def epoch_seconds(series):
+    """Convert timestamps independently of parquet's ms/us/ns resolution."""
+    if series.isna().any():
+        raise ValueError("Missing timestamp")
+    seconds = series.dt.as_unit("s")
+    if not series.eq(seconds).all():
+        raise ValueError("Expected whole-second bar timestamps")
+    return seconds.astype("int64")
+
+
 def read_day(directory, day):
     market = pq.read_table(path(directory, MARKET, day), columns=(
         "ts market_start_ts market_end_ts outcome ask_price ask_price_00 ask_size_00 "
         "bid_price bid_price_00 bid_size_00 winning_outcome quote_age_ms book_age_ms book_valid"
     ).split()).to_pandas()
-    market["start"] = market.market_start_ts.astype("int64") // 1_000_000
+    market["start"] = epoch_seconds(market.market_start_ts)
     # ts starts the bar. Its last quote only becomes available ten seconds later.
-    market["time"] = market.ts.astype("int64") // 1_000_000 + 10
+    market["time"] = epoch_seconds(market.ts) + 10
     market["sec"] = market.time - market.start
     market = market[market.sec.between(10, 290) & (market.sec % 10 == 0)].copy()
     if not ((market.market_end_ts - market.market_start_ts).dt.total_seconds() == 300).all():
@@ -77,7 +87,7 @@ def read_day(directory, day):
         # Depth reported in USDC. Restore shares (CLOB sizes are already in shares).
         out[name + "s"] = leg.ask_size_00 / leg.ask_price_00
         out[name + "b"] = leg.bid_size_00 / leg.bid_price_00
-    out["ok"] = (up.valid & down.valid
+    out["ok"] = (up.valid.fillna(False) & down.valid.reindex(up.index).fillna(False)
                  & ((up.ask_price + down.bid_price - 1).abs() < 1e-8)
                  & ((up.bid_price + down.ask_price - 1).abs() < 1e-8))
     # Two independent views of the same top level. Use the smaller size.
@@ -88,7 +98,7 @@ def read_day(directory, day):
     book = pq.read_table(path(directory, EXCHANGE, day), columns=(
         "ts instrument_class bid_size ask_size bid_price ask_price quote_age_ms"
     ).split()).to_pandas()
-    book["time"] = book.ts.astype("int64") // 1_000_000 + 10
+    book["time"] = epoch_seconds(book.ts) + 10
     for name in ("spot", "perp"):
         row = book[book.instrument_class == name].set_index("time", verify_integrity=True)
         valid = (row.quote_age_ms.between(0, 3000) & (row.bid_price > 0)

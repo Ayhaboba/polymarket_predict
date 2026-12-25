@@ -13,6 +13,7 @@ COST = 0.01
 QTY = 5
 NAMES = ["lag", "level", "poly", "spot", "perp"]
 GROUPS = [[0], [1], [2, 3], [4], [5]]
+ABLATIONS = dict(zip(NAMES, GROUPS, strict=True))
 RULES = dict(rate=COST, shares=QTY, minPrice=.20, maxPrice=.80, maxSpread=.01,
              exitSpread=.02, threshold=.01, first=20, last=230, step=10, horizon=60)
 BASE = Path(__file__).resolve().parents[1]
@@ -20,8 +21,8 @@ WEB = BASE / "web"
 OUT = BASE / "reports"
 
 
-def fee(p):
-    return COST * p * (1 - p)
+def fee(p, rate=COST):
+    return rate * p * (1 - p)
 
 
 def epoch_day(day):
@@ -65,7 +66,7 @@ def predict(d, w):
     return calls.drop_duplicates("start")
 
 
-def trade(calls, lookup, delay):
+def trade(calls, lookup, delay, rate=COST):
     """Execute independently of the next price target. Use actual opposing quotes."""
     up = calls.side.to_numpy() > 0
 
@@ -78,7 +79,7 @@ def trade(calls, lookup, delay):
     ask = np.where(up, e.u, e.d)
     qty = np.where(up, e.us, e.ds)
     entered = ok & (qty >= QTY - 1e-8) & (ask >= .2) & (ask <= .8)
-    cost = ask + fee(ask)
+    cost = ask + fee(ask, rate)
     payout = (calls.side == calls.winner).astype(float).where(calls.winner.notna()).to_numpy()
     holds = np.where(entered, payout - cost, np.nan)
     profit = holds.copy()
@@ -89,13 +90,17 @@ def trade(calls, lookup, delay):
         size = np.where(up, f.ds, f.us)
         close = (entered & (exit_after == 0) & fresh & (size >= QTY - 1e-8)
                  & (f.spread.to_numpy() <= .02 + 1e-8))
-        profit[close] = bid[close] - fee(bid[close]) - cost[close]
+        profit[close] = bid[close] - fee(bid[close], rate) - cost[close]
         exit_after[close] = sec
     return profit, holds, entered, exit_after, ask
 
 
 def interval(x, day, begin, end):
     """Ratio of total to count in resampled 3-day circular blocks, including empty days."""
+    x = np.asarray(x, dtype=float)
+    day = np.asarray(day, dtype=int)
+    if len(x) != len(day) or end <= begin or ((day < begin) | (day >= end)).any():
+        raise ValueError("Invalid bootstrap interval inputs")
     good = np.isfinite(x)
     n = end - begin
     if not good.any():
@@ -128,10 +133,12 @@ def evaluate(d, w, variants, begin, end):
         return interval(np.asarray(a), calls.day, begin, end)
 
     report = dict(markets=int(region.start.nunique()), slots=288 * (end - begin),
+                  rows=len(region), eligibleRows=int(features(region)[1].sum()),
+                  missingTargets=int((~known).sum()),
                   signals=len(calls), up=int((calls.side > 0).sum()), forecast=ci(signed),
                   correct=ci(hit), flat=int((abs(signed) < 1e-8).sum()), hitCount=int(np.nansum(hit)),
-                  gain=ci(np.asarray(actual ** 2 - errors)), mse=float(np.nanmean(errors)),
-                  naiveMse=float(np.nanmean(actual ** 2)), ablation={},
+                  gain=ci(np.asarray(actual ** 2 - errors)), mse=float(np.mean(errors[known])) if known.any() else None,
+                  naiveMse=float(np.mean(np.asarray(actual)[known] ** 2)) if known.any() else None, ablation={},
                   settledCorrect=ci((calls.side == calls.winner).astype(float).where(calls.winner.notna())))
     # Same rows for all refitted alternatives, no cherry-picking the subset of winning signals.
     matrix, valid = features(region)
@@ -147,11 +154,18 @@ def evaluate(d, w, variants, begin, end):
                            entries=int(entered.sum()), missing=int((entered & ~np.isfinite(p)).sum()),
                            wins=int((p > 0).sum()), settlement=int((entered & (elapsed == 0)).sum()),
                            stressOneCent=ci(p - .01))
+    # Sensitivity only: the original signal cohort stays fixed at COST.
+    report["feeSensitivity"] = {str(rate): {key: ci(trade(calls, lookup, delay, rate)[0])
+        for delay, key in [(0, "instant"), (10, "delayed")]}
+        for rate in (.01, .05, .07)}
     report["predictive"] = bool(report["gain"]["n"] >= 200 and report["gain"]["low"] > 0)
-    report["tradable"] = report["predictive"] and all(
+    report["scenarioPass"] = report["predictive"] and all(
         report[k]["net"]["n"] >= 200 and report[k]["net"]["days"] >= 20
         and not report[k]["missing"] and report[k]["net"]["low"] > 0
         for k in ("instant", "delayed"))
+    # Snapshot execution and historical market-specific fee parameters are unverified.
+    report["historicalFeesVerified"] = False
+    report["tradable"] = False
     return report, calls
 
 
@@ -159,6 +173,8 @@ def replay(calls, panel, w):
     # A small deterministic sample from validation. Include all surrounding steps and WAITs.
     examples = []
     for _, sig in calls[calls.sec.between(80, 200)].iloc[::-1].iterrows():
+        if pd.isna(sig.winner):
+            continue
         rows = panel[(panel.start == sig.start) & panel.ok].copy()
         if len(rows) < 24 or rows.spot.isna().any() or rows.perp.isna().any():
             continue
@@ -172,6 +188,7 @@ def replay(calls, panel, w):
 
 
 def save(name, value):
+    WEB.mkdir(parents=True, exist_ok=True)
     (WEB / name).write_text(json.dumps(value, indent=2, allow_nan=False, ensure_ascii=False) + "\n")
 
 
@@ -189,9 +206,11 @@ def main():
     use = ok & target.ok.eq(True).to_numpy()
     y = (target.mid - train.mid).to_numpy()[use]
     x = x[use]
+    if len(y) == 0 or not np.isfinite(y).all():
+        raise ValueError("No valid training targets or non-finite target")
     w = fit(x, y, list(range(6)))
     variants = {name: fit(x, y, [i for i in range(6) if i not in group])
-                for name, group in zip(NAMES, GROUPS)}
+                for name, group in ABLATIONS.items()}
     variants["ar"] = fit(x, y, [0, 1])
     val, v = evaluate(panel, w, variants, epoch_day(VALID), epoch_day(TEST))
     print("train", len(y), "weights", w)
@@ -205,6 +224,7 @@ def main():
     save("replay.json", replay(v, panel, w))
     cols = ["start", "sec", "side", "price", "delta", "move", "winner", "instant", "instant_seconds",
             "delayed_ask", "delayed", "delayed_seconds"]
+    OUT.mkdir(parents=True, exist_ok=True)
     for name, rows in (("validation", v), ("test", t)):
         rows[cols].to_csv(OUT / (name + ".csv"), index=False, float_format="%.8g")
 
