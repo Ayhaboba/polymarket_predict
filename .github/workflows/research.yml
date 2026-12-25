@@ -28,6 +28,10 @@ jobs:
           set -o pipefail
           mkdir -p reports
           python -u research/run.py --fetch 2>&1 | tee reports/run.log
+      - name: Run exploratory v2 study
+        run: |
+          set -o pipefail
+          python -u research/run_v2.py 2>&1 | tee reports/v2.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -35,5 +39,6 @@ jobs:
           path: |
             reports/
             web/model.json
+            web/model_v2.json
             web/replay.json
           if-no-files-found: warn
