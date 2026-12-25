@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
+from http.client import HTTPException
+from urllib.error import HTTPError
 from time import sleep
 from urllib.request import Request, urlopen
 
@@ -28,24 +30,37 @@ def download(job):
     directory, kind, day = job
     target = path(directory, kind, day)
     if target.exists():
-        return
+        try:
+            pq.read_metadata(target)
+            return
+        except (OSError, ValueError):
+            print(f"[download] Invalid cache: {target.name}; fetching again", flush=True)
     url = f"{ROOT}/data/{day}/{target.name}"
-    for attempt in range(4):
+    temp = target.with_suffix(".part")
+    attempts = 8
+    for attempt in range(1, attempts + 1):
         try:
             request = Request(url, headers={"User-Agent": "polymarket_predict/1.0"})
-            with urlopen(request, timeout=60) as response:
+            with urlopen(request, timeout=120) as response:
                 raw = response.read()
+                expected = response.headers.get("Content-Length")
+                if expected is not None and len(raw) != int(expected):
+                    raise ValueError(f"Incomplete response: {len(raw)} of {expected} bytes")
             if raw[:4] != b"PAR1" or raw[-4:] != b"PAR1":
                 raise ValueError(f"Bad parquet at {url}")
-            temp = target.with_suffix(".part")
             temp.write_bytes(raw)
             pq.read_metadata(temp)
             temp.replace(target)
+            print(f"[download] OK {target.name} ({len(raw):,} bytes)", flush=True)
             return
-        except (OSError, ValueError):
-            if attempt == 3:
-                raise
-            sleep(2 ** attempt)
+        except (OSError, ValueError, HTTPException) as exc:
+            temp.unlink(missing_ok=True)
+            if isinstance(exc, HTTPError) and exc.code in (401, 403, 404):
+                raise RuntimeError(f"Cannot access {url}: HTTP {exc.code}") from exc
+            print(f"[download] {target.name}: attempt {attempt}/{attempts}: {exc}", flush=True)
+            if attempt == attempts:
+                raise RuntimeError(f"Download failed after {attempts} attempts: {url}") from exc
+            sleep(min(60, 2 ** attempt))
 
 
 def epoch_seconds(series):
@@ -113,8 +128,10 @@ def dataset(directory: Path, end, fetch):
     dates = days(FIRST, end)
     if fetch:
         jobs = [(directory, kind, day) for day in dates for kind in (MARKET, EXCHANGE)]
-        with ThreadPoolExecutor(4) as pool:
+        print(f"[download] Checking {len(jobs)} daily files (cached files are reused)", flush=True)
+        with ThreadPoolExecutor(2) as pool:
             list(pool.map(download, jobs))
+    print(f"[dataset] Reading {len(dates)} days", flush=True)
     df = pd.concat([read_day(directory, day) for day in dates], ignore_index=True)
     df["day"] = df.start // 86400
     if not df.time.is_monotonic_increasing or df.time.duplicated().any():
