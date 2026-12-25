@@ -119,6 +119,7 @@ def read_day(directory, day):
         valid = (row.quote_age_ms.between(0, 3000) & (row.bid_price > 0)
                  & (row.ask_price > row.bid_price) & (row.ask_size > 0) & (row.bid_size > 0))
         out[name] = ((row.bid_size - row.ask_size) / (row.bid_size + row.ask_size)).where(valid)
+        out[name + "_mid"] = ((row.bid_price + row.ask_price) / 2).where(valid)
     out = out.reset_index().sort_values("time")
     return out[~out.start.isin([1797638400, 1797638700])]
 
